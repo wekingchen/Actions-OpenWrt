@@ -138,21 +138,50 @@ jobs:
 
     - name: Download package
       id: package
+      shell: bash
       run: |
         cd openwrt
         make defconfig
-        make download -j8
-        find dl -size -1024c -exec ls -l {} \;
-        find dl -size -1024c -exec rm -f {} \;
+        log="$RUNNER_TEMP/openwrt-x86-download.log"
+        # LEDE's aggregate download target can mask an earlier submake failure.
+        # Check both the exit status and explicit failure messages.
+        if ! make download -j8 V=s 2>&1 | tee "$log"; then
+          echo "::error::Source download failed; firmware compilation was not started."
+          exit 1
+        fi
+        if grep -E '^[[:space:]]*ERROR: .* failed to build\.|^make(\[[0-9]+\])?: \*\*\*|^make .*: build failed\.' "$log"; then
+          echo "::error::Source download reported a failed target despite a successful exit status."
+          exit 1
+        fi
+        echo "Source download completed without reported build errors."
+
+    - name: Upload download failure log
+      if: failure() && steps.package.outcome == 'failure'
+      uses: actions/upload-artifact@main
+      with:
+        name: OpenWrt_x86_download_failure
+        path: ${{ runner.temp }}/openwrt-x86-download.log
+        if-no-files-found: warn
 
     - name: Compile the firmware
       id: compile
       run: |
         cd openwrt
         echo -e "$(nproc) thread compile"
-        make -j$(nproc) || make -j1 || make -j1 V=s
+        # Retry only once, with detailed output for diagnosis.
+        make -j"$(nproc)" || make -j1 V=s
+        # A successful make is not enough: require a non-empty bootable x86 image.
+        firmware_dir=bin/targets/x86/64
+        image="$(find "$firmware_dir" -maxdepth 1 -type f -size +0c \
+          \( -name '*-combined.img' -o -name '*-combined.img.gz' \
+             -o -name '*-combined-efi.img' -o -name '*-combined-efi.img.gz' \) -print -quit)"
+        if [ -z "$image" ]; then
+          echo "::error::No non-empty combined x86 firmware image was generated."
+          exit 1
+        fi
+        echo "Verified firmware image: $image"
         echo "status=success" >> $GITHUB_OUTPUT
-        grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
+        sed -n -E 's/^CONFIG_TARGET.*DEVICE_(.*)=y$/\1/p' .config > DEVICE_NAME
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
@@ -162,22 +191,23 @@ jobs:
 
     - name: Upload bin directory
       uses: actions/upload-artifact@main
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+      if: success() && steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
       with:
         name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: openwrt/bin/packages
+        if-no-files-found: error
 
     - name: Organize files
       id: organize
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      if: success() && steps.compile.outputs.status == 'success' && (env.UPLOAD_FIRMWARE == 'true' || env.UPLOAD_RELEASE == 'true' || env.UPLOAD_COWTRANSFER == 'true' || env.UPLOAD_WETRANSFER == 'true')
       run: |
-        cd openwrt/bin/targets/*/*
+        cd openwrt/bin/targets/x86/64
         rm -rf packages
         echo "FIRMWARE=$PWD" >> $GITHUB_ENV
         echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Verify FIRMWARE path and recursively list files
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      if: success() && steps.organize.outputs.status == 'success'
       run: |
         echo "Checking FIRMWARE path and recursively listing files in directory..."
         echo "FIRMWARE path is: $FIRMWARE"
@@ -185,14 +215,15 @@ jobs:
 
     - name: Upload firmware directory
       uses: actions/upload-artifact@main
-      if: steps.organize.outputs.status == 'success' && !cancelled()
+      if: success() && steps.organize.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
       with:
         name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
         path: ${{ env.FIRMWARE }}
+        if-no-files-found: error
 
     - name: Upload firmware to cowtransfer
       id: cowtransfer
-      if: steps.organize.outputs.status == 'success' && env.UPLOAD_COWTRANSFER == 'true' && !cancelled()
+      if: success() && steps.organize.outputs.status == 'success' && env.UPLOAD_COWTRANSFER == 'true'
       run: |
         curl -fsSL git.io/file-transfer | sh
         ./transfer cow --block 2621440 -s -p 64 --no-progress ${FIRMWARE} 2>&1 | tee cowtransfer.log
@@ -201,7 +232,7 @@ jobs:
 
     - name: Upload firmware to WeTransfer
       id: wetransfer
-      if: steps.organize.outputs.status == 'success' && env.UPLOAD_WETRANSFER == 'true' && !cancelled()
+      if: success() && steps.organize.outputs.status == 'success' && env.UPLOAD_WETRANSFER == 'true'
       run: |
         curl -fsSL git.io/file-transfer | sh
         ./transfer wet -s -p 16 --no-progress ${FIRMWARE} 2>&1 | tee wetransfer.log
@@ -210,7 +241,7 @@ jobs:
 
     - name: Generate release tag
       id: tag
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: success() && steps.compile.outputs.status == 'success' && steps.organize.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true'
       run: |
         echo "release_tag=$(date +"%Y.%m.%d-%H%M")-x86" >> $GITHUB_OUTPUT
         touch release.txt
@@ -219,14 +250,16 @@ jobs:
         echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Upload firmware to release
+      id: release
       uses: softprops/action-gh-release@v1
-      if: steps.tag.outputs.status == 'success' && !cancelled()
+      if: success() && steps.compile.outputs.status == 'success' && steps.organize.outputs.status == 'success' && steps.tag.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true'
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
         tag_name: ${{ steps.tag.outputs.release_tag }}
         body_path: release.txt
         files: ${{ env.FIRMWARE }}/*
+        fail_on_unmatched_files: true
 
     - name: Delete workflow runs
       uses: wekingchen/delete-workflow-runs@main
@@ -236,7 +269,7 @@ jobs:
 
     - name: Remove old Releases
       uses: dev-drprasad/delete-older-releases@v0.3.2
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: success() && steps.release.outcome == 'success' && env.UPLOAD_RELEASE == 'true'
       with:
         keep_latest: 14
         delete_tags: true
