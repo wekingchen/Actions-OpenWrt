@@ -163,6 +163,12 @@ jobs:
         path: ${{ runner.temp }}/openwrt-x86-download.log
         if-no-files-found: warn
 
+    - name: Preflight TUIC source and patches
+      shell: bash
+      run: |
+        cd openwrt
+        bash "$GITHUB_WORKSPACE/diy-x86-tuic-preflight.sh"
+
     - name: Compile the firmware
       id: compile
       run: |
