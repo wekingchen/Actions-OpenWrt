@@ -10,6 +10,13 @@
 # Description: OpenWrt DIY script part 2 (After Update feeds)
 #
 
+# erofs-utils 1.8.10: kernel.org snapshot may be unreachable on Actions.
+# Keep the upstream version and PKG_HASH; only add source archive mirrors.
+EROFS_MAKEFILE="tools/erofs-utils/Makefile"
+if [ -f "$EROFS_MAKEFILE" ] && grep -qx 'PKG_VERSION:=1.8.10' "$EROFS_MAKEFILE" && grep -qx 'PKG_SOURCE_URL=https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/' "$EROFS_MAKEFILE"; then
+    sed -i 's|^PKG_SOURCE_URL=\(https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/\)$|PKG_SOURCE_URL=https://sources.voidlinux.org/erofs-utils-1.8.10/ https://mirror.nju.edu.cn/buildroot/erofs-utils/ \1|' "$EROFS_MAKEFILE" || exit 1
+fi
+
 # 修复 helloworld 新版 GN 在 Ubuntu 22.04 上的 host 编译兼容问题
 GN_MAKEFILE="feeds/helloworld/gn/Makefile"
 
