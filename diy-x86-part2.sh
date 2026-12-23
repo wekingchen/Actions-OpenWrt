@@ -10,6 +10,32 @@
 # Description: OpenWrt DIY script part 2 (After Update feeds)
 #
 
+# TVGuard：固定源码提交，通过原生 Makefile 生成 x86_64 包；不拉取浮动 main。
+# 此步骤在临时目录准备源码，失败即中止，不覆盖已有同名包。
+(
+    set -euo pipefail
+    rev=c730d0c5fb42e5c74cf51a4f123c51eeb925f5b6
+    dest=package/luci-app-tvguard
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] || {
+        echo "TVGuard: $dest 已存在，拒绝覆盖" >&2
+        exit 1
+    }
+    tmp=$(mktemp -d package/.tvguard-XXXXXX)
+    trap 'rm -rf -- "$tmp"' EXIT
+    git -C "$tmp" init -q
+    git -C "$tmp" fetch -q --depth=1 --no-tags https://github.com/wekingchen/luci-app-tvguard.git "$rev"
+    [ "$(git -C "$tmp" rev-parse 'FETCH_HEAD^{commit}')" = "$rev" ]
+    mkdir "$tmp/pkg"
+    git -C "$tmp" archive "$rev" -- Makefile root htdocs bridge native profiles ipkg scripts |
+        tar -x -C "$tmp/pkg"
+    test -f "$tmp/pkg/root/lib/upgrade/keep.d/tvguard"
+    test -f "$tmp/pkg/scripts/stage-openwrt-native.sh"
+    mv -T "$tmp/pkg" "$dest"
+    echo "TVGuard: 已准备 x86 原生包，源码 $rev"
+)
+tvguard_rc=$?
+[ "$tvguard_rc" -eq 0 ] || exit "$tvguard_rc"
+
 # erofs-utils 1.8.10: kernel.org snapshot may be unreachable on Actions.
 # Keep the upstream version and PKG_HASH; only add source archive mirrors.
 EROFS_MAKEFILE="tools/erofs-utils/Makefile"
