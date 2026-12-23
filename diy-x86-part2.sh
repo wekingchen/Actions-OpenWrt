@@ -14,7 +14,7 @@
 # 此步骤在临时目录准备源码，失败即中止，不覆盖已有同名包。
 (
     set -euo pipefail
-    rev=5ee183def6c07372978e6c651f7303076fb97470
+    rev=c730d0c5fb42e5c74cf51a4f123c51eeb925f5b6
     dest=package/luci-app-tvguard
     [ ! -e "$dest" ] && [ ! -L "$dest" ] || {
         echo "TVGuard: $dest 已存在，拒绝覆盖" >&2
