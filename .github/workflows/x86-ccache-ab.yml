@@ -1,4 +1,5 @@
 name: x86 ccache cold and warm (no release)
+# A/B v2: identical full builds with bounded, streamed resource diagnostics.
 on:
   workflow_dispatch:
   push:

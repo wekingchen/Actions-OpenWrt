@@ -34,6 +34,7 @@ jobs:
     steps:
     - name: Before freeing up disk space
       run: |
+        date +%s > "$RUNNER_TEMP/x86-ab-start"
         echo "Before freeing up disk space"
         echo "=============================================================================="
         df -hT
@@ -223,12 +224,23 @@ jobs:
         cmp cold/downloads.sha256 evidence/downloads.sha256
         cmp cold/snapshot evidence/snapshot
         cmp cold/fingerprint openwrt/.cache-fingerprint
+    - name: Capture runner headroom before full compile
+      if: inputs.lane != 'prepare'
+      run: bash scripts/x86-ccache-observe.sh sample
+    - name: Preserve precompile evidence before risking runner loss
+      if: inputs.lane != 'prepare'
+      uses: actions/upload-artifact@v4
+      with:
+        name: x86-precompile-${{ inputs.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: evidence/
+        retention-days: 7
+        if-no-files-found: error
     - name: Compile full firmware and verify boot image
       if: inputs.lane != 'prepare'
       id: compile
       run: |
         date +%s > evidence/compile-start
-        bash scripts/x86-compile.sh
+        bash scripts/x86-ccache-observe.sh build
         date +%s > evidence/compile-end
     - name: Gather evidence and reset counters before cache save
       if: steps.compile.outputs.status == 'success'
