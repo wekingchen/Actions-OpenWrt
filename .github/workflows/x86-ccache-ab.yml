@@ -1,0 +1,29 @@
+name: x86 ccache cold and warm (no release)
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/x86-ccache-ab]
+    paths: ['.github/workflows/x86-ccache-ab.yml']
+
+permissions:
+  contents: read
+concurrency:
+  group: x86-ccache-ab-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    uses: ./.github/workflows/x86-ccache-lane.yml
+    with:
+      lane: prepare
+  cold:
+    needs: prepare
+    uses: ./.github/workflows/x86-ccache-lane.yml
+    with:
+      lane: cold
+      snapshot: ${{ needs.prepare.outputs.snapshot }}
+  warm:
+    needs: [prepare, cold]
+    uses: ./.github/workflows/x86-ccache-lane.yml
+    with:
+      lane: warm
+      snapshot: ${{ needs.prepare.outputs.snapshot }}

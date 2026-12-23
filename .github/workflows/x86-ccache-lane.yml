@@ -1,0 +1,269 @@
+name: x86 compiler-cache verification lane
+on:
+  workflow_call:
+    inputs:
+      lane:
+        required: true
+        type: string
+      snapshot:
+        required: false
+        type: string
+    outputs:
+      snapshot:
+        value: ${{ jobs.run.outputs.snapshot }}
+
+permissions:
+  contents: read
+env:
+  REPO_URL: https://github.com/coolsnowwolf/lede
+  REPO_BRANCH: master
+  FEEDS_CONF: feeds.conf.default
+  CONFIG_FILE: x86.config
+  DIY_P1_SH: diy-x86-part1.sh
+  DIY_P2_SH: diy-x86-part2.sh
+  TZ: Asia/Shanghai
+  CCACHE_MAXSIZE: 3G
+  BENCH_LANE: ${{ inputs.lane }}
+
+jobs:
+  run:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    outputs:
+      snapshot: ${{ steps.snapshot.outputs.sha }}
+    steps:
+    - name: Before freeing up disk space
+      run: |
+        echo "Before freeing up disk space"
+        echo "=============================================================================="
+        df -hT
+        echo "=============================================================================="
+
+    - name: "Optimize Disk Space"
+      uses: "hugoalh/disk-space-optimizer-ghaction@v0.8.1"
+      with:
+        operate_sudo: "True"
+        general_include: ".+"
+        general_exclude: |-
+          ^GCC$
+          ^G\+\+$
+          Clang
+          LLVM
+        docker_include: ".+"
+        docker_prune: "True"
+        docker_clean: "True"
+        apt_prune: "True"
+        apt_clean: "True"
+        homebrew_prune: "True"
+        homebrew_clean: "True"
+        npm_prune: "True"
+        npm_clean: "True"
+        os_swap: "True"
+
+    - name: Freeing up disk space
+      uses: wekingchen/maximize-build-space@master
+      with: 
+        root-reserve-mb: 8192
+        swap-size-mb: 1
+        remove-dotnet: 'true'
+        remove-android: 'true'
+        remove-haskell: 'true'
+        remove-codeql: 'true'
+        remove-docker-images: 'true'
+
+    - name: Free up disk space complete
+      run: |
+        echo "Free up disk space complete"
+        echo "=============================================================================="
+        df -hT
+        echo "=============================================================================="
+
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Initialization environment
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo rm -rf /etc/apt/sources.list.d* /usr/local/lib/android* /etc/docker* /etc/firefox* /etc/mysql* /etc/php* /opt/google* /usr/share/dotnet* /usr/share/google* /usr/share/moby* /usr/share/mysql* /usr/share/php*
+        sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /etc/apt/sources.list.d /usr/local/lib/android
+        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
+        sudo -E apt-get -qq update
+        sudo -E apt-get -qq install $(curl -fsSL https://raw.githubusercontent.com/wekingchen/my-file/f9b55ca48761121fe256712d8907fce2a9925347/depends-ubuntuLTS)
+        sudo -E apt-get -qq autoremove --purge
+        sudo -E apt-get -qq clean
+        sudo timedatectl set-timezone "$TZ"
+        sudo chown $USER:$GROUPS $GITHUB_WORKSPACE
+
+    - name: Clone source code
+      if: inputs.lane == 'prepare'
+      working-directory: ./
+      run: |
+        df -hT $PWD
+        git clone $REPO_URL -b $REPO_BRANCH openwrt
+
+    - name: Load custom feeds
+      if: inputs.lane == 'prepare'
+      run: |
+        [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
+        chmod +x $DIY_P1_SH
+        cd openwrt
+        $GITHUB_WORKSPACE/$DIY_P1_SH
+
+    - name: Update feeds
+      if: inputs.lane == 'prepare'
+      run: cd openwrt && ./scripts/feeds update -a
+
+    - name: Install feeds
+      if: inputs.lane == 'prepare'
+      run: cd openwrt && ./scripts/feeds install -f -p helloworld shadowsocksr-libev && ./scripts/feeds install -a
+
+    - name: Load custom configuration
+      if: inputs.lane == 'prepare'
+      run: |
+        [ -e files ] && mv files openwrt/files
+        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
+        chmod +x $DIY_P2_SH
+        cd openwrt
+        $GITHUB_WORKSPACE/$DIY_P2_SH
+
+
+    - name: Freeze effective public source, not runner or signing state
+      if: inputs.lane == 'prepare'
+      id: snapshot
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd openwrt
+        scripts/getver.sh > ../version.freeze
+        scripts/get_source_date_epoch.sh > ../epoch.freeze
+        cp ../version.freeze version
+        cp ../epoch.freeze version.date
+        # Only public source from this job: never copy checkout auth, runner HOME,
+        # VCS credentials/history, package outputs or local firmware signing keys.
+        test ! -e files
+        git rev-parse HEAD > ../revisions.txt
+        ./scripts/feeds list -s >> ../revisions.txt
+        tar --exclude-vcs --exclude='./dl' --exclude='./bin' --exclude='./staging_dir' \
+          --exclude='./build_dir' --exclude='./tmp' --exclude='./.ccache' \
+          --exclude='./key-build*' --exclude='./private-key.pem' --exclude='./public-key.pem' \
+          -I 'zstd -T2 -1' -cf ../source.tar.zst .
+        cd ..
+        bytes=$(stat -c %s source.tar.zst)
+        ((bytes > 0 && bytes < 2147483648))
+        sha=$(sha256sum source.tar.zst | cut -d' ' -f1)
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+    - name: Store short-lived source snapshot
+      if: inputs.lane == 'prepare'
+      uses: actions/upload-artifact@v4
+      with:
+        name: x86-source-${{ github.run_id }}
+        path: |
+          source.tar.zst
+          revisions.txt
+        retention-days: 1
+        compression-level: 0
+    - name: Fetch exact same source bytes
+      if: inputs.lane != 'prepare'
+      uses: actions/download-artifact@v4
+      with:
+        name: x86-source-${{ github.run_id }}
+        path: snapshot
+    - name: Verify snapshot and start timer
+      if: inputs.lane != 'prepare'
+      env:
+        EXPECTED_SHA: ${{ inputs.snapshot }}
+      run: |
+        echo "$EXPECTED_SHA  snapshot/source.tar.zst" | sha256sum -c -
+        mkdir openwrt evidence
+        tar -xf snapshot/source.tar.zst -C openwrt
+        date +%s > evidence/start
+        echo "$EXPECTED_SHA" > evidence/snapshot
+        printf '%s\n' "$ImageOS $ImageVersion $RUNNER_ARCH $(nproc)" > evidence/runner
+        LC_ALL=C lscpu | grep -E '^Model name:|^CPU family:|^Model:' >> evidence/runner
+    - name: Configure clean build and compiler cache
+      if: inputs.lane != 'prepare'
+      id: cc
+      shell: bash
+      run: |
+        cd openwrt
+        if [[ ${CACHE_MODE:-on} == off ]]; then make defconfig; else bash ../scripts/x86-ccache.sh configure; fi
+    - name: Warm must restore cold objects with identical fingerprint
+      if: inputs.lane == 'warm'
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: openwrt/.ccache
+        key: ${{ steps.cc.outputs.key }}
+        fail-on-cache-miss: true
+    - name: Verify empty cold cache or nonempty restored hot cache
+      if: inputs.lane != 'prepare'
+      run: |
+        if [[ "$BENCH_LANE" == cold ]]; then test ! -e openwrt/.ccache; else test -d openwrt/.ccache; fi
+    - name: Download and verify sources
+      if: inputs.lane != 'prepare'
+      run: |
+        bash scripts/x86-download.sh
+        cd openwrt
+        bash "$GITHUB_WORKSPACE/diy-x86-tuic-preflight.sh"
+        cd dl
+        find . -type f ! -name '*.lock' -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > ../../evidence/downloads.sha256
+    - name: Fetch cold comparison evidence
+      if: inputs.lane == 'warm'
+      uses: actions/download-artifact@v4
+      with:
+        name: x86-ccache-cold-${{ github.run_id }}
+        path: cold
+    - name: Refuse drift before warm compilation
+      if: inputs.lane == 'warm'
+      run: |
+        cmp cold/runner evidence/runner
+        cmp cold/downloads.sha256 evidence/downloads.sha256
+        cmp cold/snapshot evidence/snapshot
+        cmp cold/fingerprint openwrt/.cache-fingerprint
+    - name: Compile full firmware and verify boot image
+      if: inputs.lane != 'prepare'
+      id: compile
+      run: |
+        date +%s > evidence/compile-start
+        bash scripts/x86-compile.sh
+        date +%s > evidence/compile-end
+    - name: Gather evidence and reset counters before cache save
+      if: steps.compile.outputs.status == 'success'
+      run: |
+        cd openwrt && bash ../scripts/x86-ccache.sh stats && cd ..
+        cp ccache-stats.tsv evidence/
+        cp openwrt/.cache-fingerprint evidence/fingerprint
+        cd openwrt/bin/targets/x86/64
+        cat *.manifest | LC_ALL=C sort > "$GITHUB_WORKSPACE/evidence/packages.txt"
+        grep -E '^luci-app-tvguard - ' "$GITHUB_WORKSPACE/evidence/packages.txt"
+        sha256sum *combined*.img* > "$GITHUB_WORKSPACE/evidence/images.sha256"
+    - name: Seed only the isolated benchmark key
+      if: inputs.lane == 'cold' && steps.compile.outputs.status == 'success'
+      uses: actions/cache/save@v4
+      with:
+        path: openwrt/.ccache
+        key: ${{ steps.cc.outputs.key }}
+    - name: Record net times and require real reuse
+      if: steps.compile.outputs.status == 'success'
+      run: |
+        echo "$(( $(date +%s) - $(cat evidence/start) ))" > evidence/net-seconds
+        echo "$(( $(cat evidence/compile-end) - $(cat evidence/compile-start) ))" > evidence/compile-seconds
+        echo "$BENCH_LANE: build $(cat evidence/compile-seconds)s, configure/download/cache/build/measure $(cat evidence/net-seconds)s" >> "$GITHUB_STEP_SUMMARY"
+        awk '$1 == "cache_miss" && $2 > 0 {ok=1} END {exit !ok}' evidence/ccache-stats.tsv
+        if [[ "$BENCH_LANE" == warm ]]; then
+          cmp cold/packages.txt evidence/packages.txt
+          diff <(awk '{print $2}' cold/images.sha256) <(awk '{print $2}' evidence/images.sha256)
+          awk '$1 ~ /^(direct_cache_hit|preprocessed_cache_hit)$/ {hits+=$2} END {print "warm hits:",hits; exit !(hits>0)}' evidence/ccache-stats.tsv
+          test "$(cat evidence/net-seconds)" -lt "$(cat cold/net-seconds)"
+        fi
+    - name: Retain metrics and failures, never publish firmware
+      if: always() && inputs.lane != 'prepare'
+      uses: actions/upload-artifact@v4
+      with:
+        name: x86-ccache-${{ inputs.lane }}-${{ github.run_id }}
+        path: evidence/
+        retention-days: 14
+        if-no-files-found: warn
