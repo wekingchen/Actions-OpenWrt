@@ -67,6 +67,27 @@ configure)
   echo "ABI fingerprint $abi, full source fingerprint $src"
   cat "$fp/components.sha256"
   ;;
+accept-restore)
+  # Called only in production after an attempted optional transfer. Never trust
+  # a partially extracted directory if the action omitted the matched key.
+  [[ -z ${BENCH_LANE:-} && -d "${GITHUB_WORKSPACE:?}/openwrt" && "$PWD" -ef "$GITHUB_WORKSPACE/openwrt" ]]
+  [[ -f .x86-enable-ccache && -n ${CACHE_PREFIX:?} ]]
+  if [[ ${RESTORE_OUTCOME:-} == success && -z ${MATCHED_KEY:-} && ! -e .ccache && ! -L .ccache ]]; then
+    echo "Cold cache miss: collect new objects during this build."
+  elif [[ ${RESTORE_OUTCOME:-} == success && -n ${MATCHED_KEY:-} && "$MATCHED_KEY" == "$CACHE_PREFIX"* && -d .ccache && ! -L .ccache && -n "$(find .ccache -type f -print -quit)" ]]; then
+    echo "Restored compatible compiler cache."
+  else
+    echo "::warning::Cache could not be verified; disabling it for this build."
+    rm -f -- ./.x86-enable-ccache
+    printf 'CCACHE_DISABLE=1\n' >> "${GITHUB_ENV:?}"
+    # This is the only cache path saved by this workflow. Do not follow
+    # symlinks or delete the user's workspace/build tree. It is now unused.
+    rm -rf -- ./.ccache || echo "::warning::Could not remove unused partial cache."
+    echo "usable=false" >> "${GITHUB_OUTPUT:?}"
+    exit 0
+  fi
+  echo "usable=true" >> "${GITHUB_OUTPUT:?}"
+  ;;
 stats)
   cc=staging_dir/host/bin/ccache
   test -x "$cc"
