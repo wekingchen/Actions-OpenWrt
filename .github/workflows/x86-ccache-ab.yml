@@ -1,7 +1,18 @@
 name: x86 ccache cold and warm (no release)
-# A/B v2: identical full builds with bounded, streamed resource diagnostics.
+# A/B v3: pin signed Ubuntu archives, compare independent preflight runners
+# before spending hours on identical full cold/warm builds.
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'probe: only validate environment agreement; full: gated full A/B'
+        type: choice
+        options: [probe, full]
+        default: probe
+      apt_snapshot:
+        description: 'Optional already-verified UTC snapshot ID YYYYMMDDTHHMMSSZ'
+        type: string
+        required: false
   push:
     branches: [perf/x86-ccache-ab]
     paths: ['.github/workflows/x86-ccache-ab.yml']
@@ -12,19 +23,89 @@ concurrency:
   group: x86-ccache-ab-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  plan:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      apt_snapshot: ${{ steps.plan.outputs.apt_snapshot }}
+      full: ${{ steps.plan.outputs.full }}
+    steps:
+    - name: Select one signed archive timestamp, no implicit full run
+      id: plan
+      env:
+        FULL: ${{ (github.event_name == 'workflow_dispatch' && inputs.mode == 'full') || (github.event_name == 'push' && contains(github.event.head_commit.message, '[x86-full-ab]')) }}
+        REQUESTED_SNAPSHOT: ${{ inputs.apt_snapshot }}
+        HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+      run: |
+        stamp="$REQUESTED_SNAPSHOT"
+        if [[ -z "$stamp" && "$HEAD_MESSAGE" =~ x86-apt-snapshot=([0-9]{8}T[0-9]{6}Z) ]]; then
+          stamp="${BASH_REMATCH[1]}"
+        fi
+        if [[ -z "$stamp" ]]; then stamp=$(date -u -d '2 hours ago' +%Y%m%dT%H%M%SZ); fi
+        [[ "$stamp" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
+        echo "apt_snapshot=$stamp" >> "$GITHUB_OUTPUT"
+        echo "full=$FULL" >> "$GITHUB_OUTPUT"
+        echo "Ubuntu snapshot $stamp; run full A/B: $FULL"
   prepare:
+    needs: plan
     uses: ./.github/workflows/x86-ccache-lane.yml
     with:
       lane: prepare
+      apt_snapshot: ${{ needs.plan.outputs.apt_snapshot }}
+  probe_a:
+    needs: [plan, prepare]
+    uses: ./.github/workflows/x86-ccache-lane.yml
+    with:
+      lane: probe-a
+      snapshot: ${{ needs.prepare.outputs.snapshot }}
+      apt_snapshot: ${{ needs.plan.outputs.apt_snapshot }}
+  probe_b:
+    needs: [plan, prepare]
+    uses: ./.github/workflows/x86-ccache-lane.yml
+    with:
+      lane: probe-b
+      snapshot: ${{ needs.prepare.outputs.snapshot }}
+      apt_snapshot: ${{ needs.plan.outputs.apt_snapshot }}
+  gate:
+    needs: [probe_a, probe_b]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+    - name: Download probe A evidence
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ needs.probe_a.outputs.evidence }}
+        path: probe-a
+    - name: Download probe B evidence
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ needs.probe_b.outputs.evidence }}
+        path: probe-b
+    - name: Require matching input fingerprints before full builds
+      run: |
+        cat probe-a/apt-snapshot probe-b/apt-snapshot
+        cat probe-a/runner probe-b/runner
+        diff -ru probe-a/cache-inputs probe-b/cache-inputs
+        cmp probe-a/apt-snapshot probe-b/apt-snapshot
+        cmp probe-a/snapshot probe-b/snapshot
+        cmp probe-a/fingerprint probe-b/fingerprint
+        cat probe-a/fingerprint
+        echo "Independent preflight fingerprints agree; no firmware compiled in either probe." >> "$GITHUB_STEP_SUMMARY"
   cold:
-    needs: prepare
+    needs: [plan, prepare, probe_a, gate]
+    if: needs.plan.outputs.full == 'true'
     uses: ./.github/workflows/x86-ccache-lane.yml
     with:
       lane: cold
       snapshot: ${{ needs.prepare.outputs.snapshot }}
+      apt_snapshot: ${{ needs.plan.outputs.apt_snapshot }}
+      reference_evidence: ${{ needs.probe_a.outputs.evidence }}
   warm:
-    needs: [prepare, cold]
+    needs: [plan, prepare, cold]
+    if: needs.plan.outputs.full == 'true'
     uses: ./.github/workflows/x86-ccache-lane.yml
     with:
       lane: warm
       snapshot: ${{ needs.prepare.outputs.snapshot }}
+      apt_snapshot: ${{ needs.plan.outputs.apt_snapshot }}
+      reference_evidence: ${{ needs.cold.outputs.evidence }}
