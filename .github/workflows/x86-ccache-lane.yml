@@ -37,7 +37,7 @@ env:
 jobs:
   run:
     runs-on: ubuntu-22.04
-    timeout-minutes: ${{ (inputs.lane == 'cold' || inputs.lane == 'warm') && 360 || 40 }}
+    timeout-minutes: ${{ (inputs.lane == 'cold' || inputs.lane == 'warm') && 360 || 55 }}
     outputs:
       snapshot: ${{ steps.snapshot.outputs.sha }}
       evidence: ${{ steps.evidence_name.outputs.name }}
@@ -95,7 +95,7 @@ jobs:
         persist-credentials: false
 
     - name: Initialization environment
-      timeout-minutes: 30
+      timeout-minutes: 40
       run: |
         test -n "$BENCH_APT_SNAPSHOT"
         bash scripts/x86-initialize.sh https://raw.githubusercontent.com/wekingchen/my-file/f9b55ca48761121fe256712d8907fce2a9925347/depends-ubuntuLTS
