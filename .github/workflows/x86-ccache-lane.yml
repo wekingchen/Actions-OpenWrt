@@ -11,6 +11,10 @@ on:
       apt_snapshot:
         required: true
         type: string
+      baseline_run:
+        description: 'Only warm replay: numeric ID of a completed cold baseline in this repository and branch'
+        required: false
+        type: string
       reference_evidence:
         required: false
         type: string
@@ -20,8 +24,7 @@ on:
       evidence:
         value: ${{ jobs.run.outputs.evidence }}
 
-permissions:
-  contents: read
+## Permissions are set by the caller: contents:read; replay also needs actions:read.
 env:
   REPO_URL: https://github.com/coolsnowwolf/lede
   REPO_BRANCH: master
@@ -177,7 +180,9 @@ jobs:
       if: inputs.lane != 'prepare'
       uses: actions/download-artifact@v4
       with:
-        name: x86-source-${{ github.run_id }}
+        name: x86-source-${{ inputs.baseline_run || github.run_id }}
+        run-id: ${{ inputs.baseline_run || github.run_id }}
+        github-token: ${{ inputs.baseline_run && github.token || '' }}
         path: snapshot
     - name: Verify snapshot and start timer
       if: inputs.lane != 'prepare'
@@ -220,9 +225,15 @@ jobs:
       uses: actions/download-artifact@v4
       with:
         name: ${{ inputs.reference_evidence }}
+        run-id: ${{ inputs.baseline_run || github.run_id }}
+        github-token: ${{ inputs.baseline_run && github.token || '' }}
         path: reference
     - name: Refuse host or source drift before cache restore or long compilation
       if: inputs.lane == 'cold' || inputs.lane == 'warm'
+      id: compare
+      env:
+        REPLAY_RUN: ${{ inputs.baseline_run }}
+        LOCAL_KEY: ${{ steps.cc.outputs.key }}
       run: |
         diff -ru reference/cache-inputs evidence/cache-inputs
         cmp reference/fingerprint evidence/fingerprint
@@ -230,15 +241,36 @@ jobs:
         cmp reference/apt-snapshot evidence/apt-snapshot
         # A preflight probe is not timed; cold and warm are.
         if [[ "$BENCH_LANE" == warm ]]; then
-          diff -u reference/runner evidence/runner
+          if [[ -z "$REPLAY_RUN" ]]; then
+            diff -u reference/runner evidence/runner
+          else
+            # A different CPU allows a functional replay, never a full speed claim.
+            cmp <(head -1 reference/runner) <(head -1 evidence/runner)
+            if diff -u reference/runner evidence/runner; then
+              echo identical > evidence/timing-class
+            else
+              echo mixed-cpu-not-comparable > evidence/timing-class
+            fi
+            cp reference/runner evidence/cold-runner
+          fi
         fi
+        key="$LOCAL_KEY"
+        if [[ -n "$REPLAY_RUN" ]]; then
+          [[ "$BENCH_LANE" == warm && "$REPLAY_RUN" =~ ^[1-9][0-9]+$ ]]
+          read -r abi src < evidence/fingerprint
+          [[ "$abi" =~ ^[a-f0-9]{64}$ && "$src" =~ ^[a-f0-9]{64}$ ]]
+          test "$key" = "x86-ab-v2-$GITHUB_RUN_ID-$abi-$src"
+          key="x86-ab-v2-$REPLAY_RUN-$abi-$src"
+        fi
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+        date +%s > evidence/before-restore
     - name: Warm must restore cold objects with identical fingerprint
       if: inputs.lane == 'warm'
       id: restore
       uses: actions/cache/restore@v4
       with:
         path: openwrt/.ccache
-        key: ${{ steps.cc.outputs.key }}
+        key: ${{ steps.compare.outputs.key }}
         fail-on-cache-miss: true
     - name: Verify empty cold cache or nonempty restored hot cache
       if: inputs.lane == 'cold' || inputs.lane == 'warm'
@@ -248,6 +280,7 @@ jobs:
         if [[ "$BENCH_LANE" == cold ]]; then
           test ! -e openwrt/.ccache
         else
+          echo "$(( $(date +%s) - $(cat evidence/before-restore) ))" > evidence/restore-seconds
           test "$CACHE_HIT" = true
           test -n "$(find openwrt/.ccache -type f -print -quit)"
         fi
@@ -316,8 +349,33 @@ jobs:
           warm_misses=$(misses evidence/ccache-stats.tsv)
           echo "hits $cold_hits -> $warm_hits; misses $cold_misses -> $warm_misses"
           ((warm_hits > cold_hits && warm_misses < cold_misses))
-          test "$(cat evidence/net-seconds)" -lt "$(cat reference/net-seconds)"
+          if [[ ! -f evidence/timing-class || "$(cat evidence/timing-class)" == identical ]]; then
+            test "$(cat evidence/net-seconds)" -lt "$(cat reference/net-seconds)"
+          else
+            echo "MIXED CPU: full build validates functional reuse only. Never report these timings as measured savings." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if cmp reference/images.sha256 evidence/images.sha256; then
+            echo identical > evidence/full-image-digests
+          else
+            echo different-requires-review > evidence/full-image-digests
+          fi
         fi
+    - name: Seal full replay evidence before any sample modifies build objects
+      if: inputs.baseline_run != '' && steps.compile.outputs.status == 'success'
+      uses: actions/upload-artifact@v4
+      with:
+        name: x86-full-replay-${{ github.run_id }}-${{ github.run_attempt }}
+        path: evidence/
+        retention-days: 14
+        if-no-files-found: error
+    - name: Compare clean BusyBox compiles on this one machine and exact toolchain
+      if: inputs.baseline_run != '' && steps.compile.outputs.status == 'success'
+      timeout-minutes: 24
+      run: |
+        left=$(( 354*60 - ($(date +%s) - $(cat "$RUNNER_TEMP/x86-ab-start")) ))
+        (( left > 0 ))
+        (( left <= 23*60 )) || left=$(( 23*60 ))
+        timeout -k 20s "${left}s" bash scripts/x86-ccache-same-runner.sh
     - name: Retain metrics and failures, never publish firmware
       if: always() && inputs.lane != 'prepare'
       uses: actions/upload-artifact@v4
