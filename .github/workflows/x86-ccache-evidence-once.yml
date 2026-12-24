@@ -1,0 +1,63 @@
+name: Audit preserved x86 cache evidence (no firmware build)
+on:
+  push:
+    branches: [perf/x86-ccache-ab]
+    paths: ['.github/workflows/x86-ccache-evidence-once.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: contains(github.event.head_commit.message, '[x86-evidence]')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@v4
+    - name: Read only the three immutable recorded artifacts from the trusted producer runs
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        getrun() {
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1" | jq -e --arg repo "$GITHUB_REPOSITORY" --arg h "$2" --arg p "$3" '.head_repository.full_name == $repo and .head_sha == $h and .head_branch == "perf/x86-ccache-ab" and .path == $p' >/dev/null
+        }
+        getrun 51539452629 663367a4250cb711cb56a36368d1c38b84dda8cf .github/workflows/x86-ccache-ab.yml
+        getrun 51598799267 9fa334b0dcbdecf31d5ddbfd5710774212738ed7 .github/workflows/x86-ccache-replay.yml
+        gh api "repos/$GITHUB_REPOSITORY/actions/jobs/159298168985" | jq -e '.run_id==51539452629 and .name=="cold / run" and .conclusion=="success"' >/dev/null
+        gh api "repos/$GITHUB_REPOSITORY/actions/jobs/159482214524" | jq -e '.run_id==51598799267 and .conclusion=="failure" and ([.steps[] | select(.conclusion=="failure") | .name] == ["Compare clean BusyBox compiles on this one machine and exact toolchain"]) and (.steps | any(.name=="Seal full replay evidence before any sample modifies build objects" and .conclusion=="success"))' >/dev/null
+        while read -r dir id run name digest; do
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" | jq -e --arg n "$name" --arg d "sha256:$digest" --argjson r "$run" '.name==$n and .digest==$d and .expired==false and .workflow_run.id==$r' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$dir.zip"
+          echo "$digest  $dir.zip" | sha256sum -c -
+          unzip -q "$dir.zip" -d "$dir"
+        done <<'PROVENANCE'
+        cold 17769335503 51539452629 x86-ccache-cold-51539452629-1 5089f43b7cdf9ae898d433a90a1953ab768de8d50df1ea61cb6bd7d6ebc3e0de
+        sealed 17788125075 51598799267 x86-full-replay-51598799267-1 afce06ced45ccd5285ace11cabb002903209b9a7ae847052f7d1f91b6af7f13b
+        warm 17786953782 51598799267 x86-ccache-warm-51598799267-1 46be7f46b72fe9dc78de61b0e2678d884ac1b0554a8bdd9c56e2268d2d6fdad1
+        PROVENANCE
+    - name: Verify actual full reuse, original image evidence and same-runner paired output
+      shell: bash
+      run: |
+        set -euo pipefail
+        diff -ru --exclude=paired-busybox sealed warm
+        for f in snapshot fingerprint apt-snapshot downloads.sha256 packages.txt; do cmp "cold/$f" "sealed/$f"; done
+        diff -ru cold/cache-inputs sealed/cache-inputs
+        test "$(cat cold/compile-exit)" = 0 && test "$(cat sealed/compile-exit)" = 0
+        test "$(cat sealed/timing-class)" = mixed-cpu-not-comparable
+        test "$(cat sealed/full-image-digests)" = different-requires-review
+        cat cold/images.sha256 sealed/images.sha256
+        diff <(awk '{print $2}' cold/images.sha256) <(awk '{print $2}' sealed/images.sha256)
+        test "$(wc -l < cold/packages.txt)" -eq 603
+        echo 'Combined EFI image digests differ. This check does not prove firmware byte equality, boot or whole-build speed.'
+        for tuple in 'cold 5570 46280' 'sealed 51204 637'; do
+          read -r dir h m <<< "$tuple"
+          awk -v h="$h" -v m="$m" '$1 ~ /^(direct_cache_hit|preprocessed_cache_hit)$/ {hit+=$2} $1=="cache_miss"{miss=$2} END{print "hits",hit,"misses",miss; exit !(hit==h && miss==m)}' "$dir/ccache-stats.tsv"
+        done
+        python3 scripts/x86-ccache-verify-sample.py warm/paired-busybox | tee -a "$GITHUB_STEP_SUMMARY"
+        cp -r warm/paired-busybox bad
+        sed -i '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' bad/warm2.objects
+        if python3 scripts/x86-ccache-verify-sample.py bad; then exit 1; fi
+        cp warm/paired-busybox/warm2.objects bad/warm2.objects
+        sed -i '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' bad/cold2.binaries
+        if python3 scripts/x86-ccache-verify-sample.py bad; then exit 1; fi
