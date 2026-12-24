@@ -141,12 +141,21 @@ jobs:
         if [[ ${CACHE_MODE:-on} == off ]]; then make defconfig; else bash ../scripts/x86-ccache.sh configure; fi
     - name: Restore compatible compiler objects
       id: restore
+      continue-on-error: true
       if: steps.cc.outputs.enabled == 'true'
       uses: actions/cache/restore@v4
       with:
         path: openwrt/.ccache
         key: ${{ steps.cc.outputs.key }}
         restore-keys: ${{ steps.cc.outputs.prefix }}
+    - name: Verify optional restore or continue without cache
+      id: cache_state
+      if: steps.cc.outputs.enabled == 'true'
+      env:
+        RESTORE_OUTCOME: ${{ steps.restore.outcome }}
+        MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+        CACHE_PREFIX: ${{ steps.cc.outputs.prefix }}
+      run: cd openwrt && bash "$GITHUB_WORKSPACE/scripts/x86-ccache.sh" accept-restore
     - name: Download package
       id: package
       shell: bash
@@ -172,11 +181,14 @@ jobs:
       run: bash scripts/x86-compile.sh
 
     - name: Measure and reset counters before saving
-      if: steps.cc.outputs.enabled == 'true' && steps.compile.outputs.status == 'success'
+      id: cache_stats
+      continue-on-error: true
+      if: steps.cache_state.outputs.usable == 'true' && steps.compile.outputs.status == 'success'
       shell: bash
       run: cd openwrt && bash ../scripts/x86-ccache.sh stats
     - name: Save verified compiler objects
-      if: steps.cc.outputs.enabled == 'true' && steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && steps.compile.outputs.status == 'success'
+      continue-on-error: true
+      if: steps.cache_stats.outcome == 'success' && steps.cache_state.outputs.usable == 'true' && steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && steps.compile.outputs.status == 'success'
       uses: actions/cache/save@v4
       with:
         path: openwrt/.ccache
