@@ -69,7 +69,12 @@ for pkg in "${packages[@]}"; do
   [[ "$pkg" =~ ^[[:alnum:]][[:alnum:].+:-]*$ ]] || { echo "::error::Invalid dependency-list token"; exit 1; }
 done
 printf 'Installing %s dependency packages\n' "${#packages[@]}"
-step "Install build dependencies" sudo -E timeout -k 30s 10m apt-get "${apt_opts[@]}" \
+# Ordinary mirrors normally finish quickly. In the signed snapshot preflight,
+# APT was still downloading package 356 of 406 at the old ten-minute cutoff.
+install_budget=10m
+if [[ -n "$snapshot" ]]; then install_budget=25m; fi
+printf 'Dependency installation deadline: %s\n' "$install_budget"
+step "Install build dependencies" sudo -E timeout -k 30s "$install_budget" apt-get "${apt_opts[@]}" \
   install "${packages[@]}"
 step "Remove unused dependencies" sudo -E timeout -k 30s 5m apt-get "${apt_opts[@]}" autoremove --purge
 step "Clean package archives" sudo -E timeout -k 30s 2m apt-get clean
