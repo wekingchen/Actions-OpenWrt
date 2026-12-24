@@ -65,13 +65,4 @@ compile warm2
 mv "$cache" "$cache.warm"; mkdir "$cache"
 compile cold2
 (( $(misses "$out/cold2.stats") >= 50 && $(hits "$out/warm2.stats") > $(hits "$out/cold2.stats") && $(misses "$out/warm2.stats") < $(misses "$out/cold2.stats") ))
-cmp "$out/warm.binaries" "$out/warm2.binaries"
-if cmp "$out/cold.binaries" "$out/cold2.binaries"; then echo identical; else echo independent-cold-digests-differ; fi > "$out/cold-reproducibility"
-cmp "$out/cold.objects" "$out/warm.objects"
-cmp "$out/cold.binaries" "$out/warm.binaries"
-cold=$(cat "$out/cold.compile-ms"); warm=$(cat "$out/warm.compile-ms")
-cost=$(( $(cat "$out/pack-ms") + $(cat "$out/unpack-ms") ))
-echo "BusyBox only, same runner; clean builds $cold -> $warm ms, pack+unpack $cost ms, hits $ch -> $wh, misses $cm -> $wm" | tee "$out/result" >> "$GITHUB_STEP_SUMMARY"
-cold2=$(cat "$out/cold2.compile-ms"); warm2=$(cat "$out/warm2.compile-ms")
-echo "Reverse-order check (warm then independent empty cache): $warm2 vs $cold2 ms" | tee -a "$out/result" >> "$GITHUB_STEP_SUMMARY"
-(( warm + cost < cold && warm2 + cost < cold2 ))
+python3 "$GITHUB_WORKSPACE/scripts/x86-ccache-verify-sample.py" "$out" | tee "$out/result" >> "$GITHUB_STEP_SUMMARY"
