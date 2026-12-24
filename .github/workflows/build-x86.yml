@@ -14,6 +14,11 @@ on:
   repository_dispatch:
   workflow_dispatch:
     inputs:
+      cache_mode:
+        description: 'C/C++ 编译缓存（off 完全关闭，方便排查）'
+        type: choice
+        options: [on-cache, off-cache]
+        default: on-cache
       ssh:
         description: 'SSH connection to Actions'
         required: false
@@ -32,6 +37,8 @@ env:
   UPLOAD_WETRANSFER: false
   UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
+  CACHE_MODE: ${{ inputs.cache_mode == 'off-cache' && 'off' || 'on' }}
+  CCACHE_MAXSIZE: 3G
 
 jobs:
   build:
@@ -69,7 +76,7 @@ jobs:
     - name: Freeing up disk space
       uses: wekingchen/maximize-build-space@master
       with: 
-        root-reserve-mb: 2048
+        root-reserve-mb: 8192  # cache tarball is staged in RUNNER_TEMP on /
         swap-size-mb: 1
         remove-dotnet: 'true'
         remove-android: 'true'
@@ -88,18 +95,8 @@ jobs:
       uses: actions/checkout@main
 
     - name: Initialization environment
-      env:
-        DEBIAN_FRONTEND: noninteractive
-      run: |
-        sudo rm -rf /etc/apt/sources.list.d* /usr/local/lib/android* /etc/docker* /etc/firefox* /etc/mysql* /etc/php* /opt/google* /usr/share/dotnet* /usr/share/google* /usr/share/moby* /usr/share/mysql* /usr/share/php*
-        sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /etc/apt/sources.list.d /usr/local/lib/android
-        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
-        sudo -E apt-get -qq update
-        sudo -E apt-get -qq install $(curl -fsSL raw.githubusercontent.com/wekingchen/my-file/master/depends-ubuntuLTS)
-        sudo -E apt-get -qq autoremove --purge
-        sudo -E apt-get -qq clean
-        sudo timedatectl set-timezone "$TZ"
-        sudo chown $USER:$GROUPS $GITHUB_WORKSPACE
+      timeout-minutes: 30
+      run: BENCH_APT_SNAPSHOT= bash scripts/x86-initialize.sh https://raw.githubusercontent.com/wekingchen/my-file/master/depends-ubuntuLTS
 
     - name: Clone source code
       working-directory: ./
@@ -136,24 +133,33 @@ jobs:
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
 
-    - name: Download package
-      id: package
+    - name: Configure clean build and compiler cache
+      id: cc
       shell: bash
       run: |
         cd openwrt
-        make defconfig
-        log="$RUNNER_TEMP/openwrt-x86-download.log"
-        # LEDE's aggregate download target can mask an earlier submake failure.
-        # Check both the exit status and explicit failure messages.
-        if ! make download -j8 V=s 2>&1 | tee "$log"; then
-          echo "::error::Source download failed; firmware compilation was not started."
-          exit 1
-        fi
-        if grep -E '^[[:space:]]*ERROR: .* failed to build\.|^make(\[[0-9]+\])?: \*\*\*|^make .*: build failed\.' "$log"; then
-          echo "::error::Source download reported a failed target despite a successful exit status."
-          exit 1
-        fi
-        echo "Source download completed without reported build errors."
+        if [[ ${CACHE_MODE:-on} == off ]]; then make defconfig; else bash ../scripts/x86-ccache.sh configure; fi
+    - name: Restore compatible compiler objects
+      id: restore
+      continue-on-error: true
+      if: steps.cc.outputs.enabled == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: openwrt/.ccache
+        key: ${{ steps.cc.outputs.key }}
+        restore-keys: ${{ steps.cc.outputs.prefix }}
+    - name: Verify optional restore or continue without cache
+      id: cache_state
+      if: steps.cc.outputs.enabled == 'true'
+      env:
+        RESTORE_OUTCOME: ${{ steps.restore.outcome }}
+        MATCHED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+        CACHE_PREFIX: ${{ steps.cc.outputs.prefix }}
+      run: cd openwrt && bash "$GITHUB_WORKSPACE/scripts/x86-ccache.sh" accept-restore
+    - name: Download package
+      id: package
+      shell: bash
+      run: bash scripts/x86-download.sh
 
     - name: Upload download failure log
       if: failure() && steps.package.outcome == 'failure'
@@ -171,25 +177,22 @@ jobs:
 
     - name: Compile the firmware
       id: compile
-      run: |
-        cd openwrt
-        echo -e "$(nproc) thread compile"
-        # Retry only once, with detailed output for diagnosis.
-        make -j"$(nproc)" || make -j1 V=s
-        # A successful make is not enough: require a non-empty bootable x86 image.
-        firmware_dir=bin/targets/x86/64
-        image="$(find "$firmware_dir" -maxdepth 1 -type f -size +0c \
-          \( -name '*-combined.img' -o -name '*-combined.img.gz' \
-             -o -name '*-combined-efi.img' -o -name '*-combined-efi.img.gz' \) -print -quit)"
-        if [ -z "$image" ]; then
-          echo "::error::No non-empty combined x86 firmware image was generated."
-          exit 1
-        fi
-        echo "Verified firmware image: $image"
-        echo "status=success" >> $GITHUB_OUTPUT
-        sed -n -E 's/^CONFIG_TARGET.*DEVICE_(.*)=y$/\1/p' .config > DEVICE_NAME
-        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
-        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+      shell: bash
+      run: bash scripts/x86-compile.sh
+
+    - name: Measure and reset counters before saving
+      id: cache_stats
+      continue-on-error: true
+      if: steps.cache_state.outputs.usable == 'true' && steps.compile.outputs.status == 'success'
+      shell: bash
+      run: cd openwrt && bash ../scripts/x86-ccache.sh stats
+    - name: Save verified compiler objects
+      continue-on-error: true
+      if: steps.cache_stats.outcome == 'success' && steps.cache_state.outputs.usable == 'true' && steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && steps.compile.outputs.status == 'success'
+      uses: actions/cache/save@v4
+      with:
+        path: openwrt/.ccache
+        key: ${{ steps.cc.outputs.key }}
 
     - name: Check space usage
       if: (!cancelled())
