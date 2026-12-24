@@ -8,9 +8,17 @@ on:
       snapshot:
         required: false
         type: string
+      apt_snapshot:
+        required: true
+        type: string
+      reference_evidence:
+        required: false
+        type: string
     outputs:
       snapshot:
         value: ${{ jobs.run.outputs.snapshot }}
+      evidence:
+        value: ${{ jobs.run.outputs.evidence }}
 
 permissions:
   contents: read
@@ -24,13 +32,15 @@ env:
   TZ: Asia/Shanghai
   CCACHE_MAXSIZE: 3G
   BENCH_LANE: ${{ inputs.lane }}
+  BENCH_APT_SNAPSHOT: ${{ inputs.apt_snapshot }}
 
 jobs:
   run:
     runs-on: ubuntu-22.04
-    timeout-minutes: 360
+    timeout-minutes: ${{ (inputs.lane == 'cold' || inputs.lane == 'warm') && 360 || 40 }}
     outputs:
       snapshot: ${{ steps.snapshot.outputs.sha }}
+      evidence: ${{ steps.evidence_name.outputs.name }}
     steps:
     - name: Before freeing up disk space
       run: |
@@ -85,18 +95,15 @@ jobs:
         persist-credentials: false
 
     - name: Initialization environment
-      env:
-        DEBIAN_FRONTEND: noninteractive
+      timeout-minutes: 30
       run: |
-        sudo rm -rf /etc/apt/sources.list.d* /usr/local/lib/android* /etc/docker* /etc/firefox* /etc/mysql* /etc/php* /opt/google* /usr/share/dotnet* /usr/share/google* /usr/share/moby* /usr/share/mysql* /usr/share/php*
-        sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php /etc/apt/sources.list.d /usr/local/lib/android
-        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
-        sudo -E apt-get -qq update
-        sudo -E apt-get -qq install $(curl -fsSL https://raw.githubusercontent.com/wekingchen/my-file/f9b55ca48761121fe256712d8907fce2a9925347/depends-ubuntuLTS)
-        sudo -E apt-get -qq autoremove --purge
-        sudo -E apt-get -qq clean
-        sudo timedatectl set-timezone "$TZ"
-        sudo chown $USER:$GROUPS $GITHUB_WORKSPACE
+        test -n "$BENCH_APT_SNAPSHOT"
+        bash scripts/x86-initialize.sh https://raw.githubusercontent.com/wekingchen/my-file/f9b55ca48761121fe256712d8907fce2a9925347/depends-ubuntuLTS
+
+    - name: Name this attempt's evidence
+      if: inputs.lane != 'prepare'
+      id: evidence_name
+      run: echo "name=x86-ccache-$BENCH_LANE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
     - name: Clone source code
       if: inputs.lane == 'prepare'
@@ -182,6 +189,8 @@ jobs:
         tar -xf snapshot/source.tar.zst -C openwrt
         date +%s > evidence/start
         echo "$EXPECTED_SHA" > evidence/snapshot
+        printf '%s\n' "$BENCH_APT_SNAPSHOT" > evidence/apt-snapshot
+        cp "$RUNNER_TEMP/x86-apt-snapshot.log" evidence/apt-update.log
         printf '%s\n' "$ImageOS $ImageVersion $RUNNER_ARCH $(nproc)" > evidence/runner
         LC_ALL=C lscpu | grep -E '^Model name:|^CPU family:|^Model:' >> evidence/runner
     - name: Configure clean build and compiler cache
@@ -190,7 +199,39 @@ jobs:
       shell: bash
       run: |
         cd openwrt
-        if [[ ${CACHE_MODE:-on} == off ]]; then make defconfig; else bash ../scripts/x86-ccache.sh configure; fi
+        bash ../scripts/x86-ccache.sh configure
+    - name: Capture component fingerprints before touching any cache
+      if: inputs.lane != 'prepare'
+      run: |
+        cp openwrt/.cache-fingerprint evidence/fingerprint
+        cp -a openwrt/.x86-cache-fingerprint evidence/cache-inputs
+        cat evidence/cache-inputs/components.sha256
+        grep -E '^libc6|^libc-dev-bin=|^gcc|^binutils' evidence/cache-inputs/host-packages.txt
+    - name: Preserve fingerprint even if a later guard or restore fails
+      if: inputs.lane != 'prepare'
+      uses: actions/upload-artifact@v4
+      with:
+        name: x86-fingerprint-${{ inputs.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: evidence/
+        retention-days: 14
+        if-no-files-found: error
+    - name: Download compatible probe or cold evidence
+      if: inputs.lane == 'cold' || inputs.lane == 'warm'
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.reference_evidence }}
+        path: reference
+    - name: Refuse host or source drift before cache restore or long compilation
+      if: inputs.lane == 'cold' || inputs.lane == 'warm'
+      run: |
+        diff -ru reference/cache-inputs evidence/cache-inputs
+        cmp reference/fingerprint evidence/fingerprint
+        cmp reference/snapshot evidence/snapshot
+        cmp reference/apt-snapshot evidence/apt-snapshot
+        # A preflight probe is not timed; cold and warm are.
+        if [[ "$BENCH_LANE" == warm ]]; then
+          diff -u reference/runner evidence/runner
+        fi
     - name: Warm must restore cold objects with identical fingerprint
       if: inputs.lane == 'warm'
       id: restore
@@ -200,35 +241,32 @@ jobs:
         key: ${{ steps.cc.outputs.key }}
         fail-on-cache-miss: true
     - name: Verify empty cold cache or nonempty restored hot cache
-      if: inputs.lane != 'prepare'
+      if: inputs.lane == 'cold' || inputs.lane == 'warm'
+      env:
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
       run: |
-        if [[ "$BENCH_LANE" == cold ]]; then test ! -e openwrt/.ccache; else test -d openwrt/.ccache; fi
+        if [[ "$BENCH_LANE" == cold ]]; then
+          test ! -e openwrt/.ccache
+        else
+          test "$CACHE_HIT" = true
+          test -n "$(find openwrt/.ccache -type f -print -quit)"
+        fi
     - name: Download and verify sources
-      if: inputs.lane != 'prepare'
+      if: inputs.lane == 'cold' || inputs.lane == 'warm'
       run: |
         bash scripts/x86-download.sh
         cd openwrt
         bash "$GITHUB_WORKSPACE/diy-x86-tuic-preflight.sh"
         cd dl
         find . -type f ! -name '*.lock' -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > ../../evidence/downloads.sha256
-    - name: Fetch cold comparison evidence
+    - name: Refuse source-download drift before warm compilation
       if: inputs.lane == 'warm'
-      uses: actions/download-artifact@v4
-      with:
-        name: x86-ccache-cold-${{ github.run_id }}
-        path: cold
-    - name: Refuse drift before warm compilation
-      if: inputs.lane == 'warm'
-      run: |
-        cmp cold/runner evidence/runner
-        cmp cold/downloads.sha256 evidence/downloads.sha256
-        cmp cold/snapshot evidence/snapshot
-        cmp cold/fingerprint openwrt/.cache-fingerprint
+      run: cmp reference/downloads.sha256 evidence/downloads.sha256
     - name: Capture runner headroom before full compile
-      if: inputs.lane != 'prepare'
+      if: inputs.lane == 'cold' || inputs.lane == 'warm'
       run: bash scripts/x86-ccache-observe.sh sample
     - name: Preserve precompile evidence before risking runner loss
-      if: inputs.lane != 'prepare'
+      if: inputs.lane == 'cold' || inputs.lane == 'warm'
       uses: actions/upload-artifact@v4
       with:
         name: x86-precompile-${{ inputs.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -236,7 +274,7 @@ jobs:
         retention-days: 7
         if-no-files-found: error
     - name: Compile full firmware and verify boot image
-      if: inputs.lane != 'prepare'
+      if: inputs.lane == 'cold' || inputs.lane == 'warm'
       id: compile
       run: |
         date +%s > evidence/compile-start
@@ -247,7 +285,6 @@ jobs:
       run: |
         cd openwrt && bash ../scripts/x86-ccache.sh stats && cd ..
         cp ccache-stats.tsv evidence/
-        cp openwrt/.cache-fingerprint evidence/fingerprint
         cd openwrt/bin/targets/x86/64
         cat *.manifest | LC_ALL=C sort > "$GITHUB_WORKSPACE/evidence/packages.txt"
         grep -E '^luci-app-tvguard - ' "$GITHUB_WORKSPACE/evidence/packages.txt"
@@ -264,18 +301,28 @@ jobs:
         echo "$(( $(date +%s) - $(cat evidence/start) ))" > evidence/net-seconds
         echo "$(( $(cat evidence/compile-end) - $(cat evidence/compile-start) ))" > evidence/compile-seconds
         echo "$BENCH_LANE: build $(cat evidence/compile-seconds)s, configure/download/cache/build/measure $(cat evidence/net-seconds)s" >> "$GITHUB_STEP_SUMMARY"
-        awk '$1 == "cache_miss" && $2 > 0 {ok=1} END {exit !ok}' evidence/ccache-stats.tsv
-        if [[ "$BENCH_LANE" == warm ]]; then
-          cmp cold/packages.txt evidence/packages.txt
-          diff <(awk '{print $2}' cold/images.sha256) <(awk '{print $2}' evidence/images.sha256)
-          awk '$1 ~ /^(direct_cache_hit|preprocessed_cache_hit)$/ {hits+=$2} END {print "warm hits:",hits; exit !(hits>0)}' evidence/ccache-stats.tsv
-          test "$(cat evidence/net-seconds)" -lt "$(cat cold/net-seconds)"
+        if [[ "$BENCH_LANE" == cold ]]; then
+          awk '$1 == "cache_miss" && $2 > 0 {ok=1} END {exit !ok}' evidence/ccache-stats.tsv
+        elif [[ "$BENCH_LANE" == warm ]]; then
+          cmp reference/packages.txt evidence/packages.txt
+          diff <(awk '{print $2}' reference/images.sha256) <(awk '{print $2}' evidence/images.sha256)
+          # A cold build can have local hits; require *more* hits and fewer
+          # misses across the identical full build after exact cache restore.
+          hits() { awk '$1 ~ /^(direct_cache_hit|preprocessed_cache_hit)$/ {n+=$2} END {print n+0}' "$1"; }
+          misses() { awk '$1 == "cache_miss" {n+=$2} END {print n+0}' "$1"; }
+          cold_hits=$(hits reference/ccache-stats.tsv)
+          warm_hits=$(hits evidence/ccache-stats.tsv)
+          cold_misses=$(misses reference/ccache-stats.tsv)
+          warm_misses=$(misses evidence/ccache-stats.tsv)
+          echo "hits $cold_hits -> $warm_hits; misses $cold_misses -> $warm_misses"
+          ((warm_hits > cold_hits && warm_misses < cold_misses))
+          test "$(cat evidence/net-seconds)" -lt "$(cat reference/net-seconds)"
         fi
     - name: Retain metrics and failures, never publish firmware
       if: always() && inputs.lane != 'prepare'
       uses: actions/upload-artifact@v4
       with:
-        name: x86-ccache-${{ inputs.lane }}-${{ github.run_id }}
+        name: x86-ccache-${{ inputs.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
         path: evidence/
         retention-days: 14
         if-no-files-found: warn
