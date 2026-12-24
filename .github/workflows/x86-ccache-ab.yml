@@ -1,6 +1,7 @@
 name: x86 ccache cold and warm (no release)
 # A/B v3: pin signed Ubuntu archives, compare independent preflight runners
 # before spending hours on identical full cold/warm builds.
+# Snapshot package downloads have their own bounded, longer install deadline.
 on:
   workflow_dispatch:
     inputs:
